@@ -1,0 +1,102 @@
+name: Android CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          cache-disabled: true
+
+      - name: Setup Android SDK (Deterministic)
+        shell: bash
+        run: |
+          set -e
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            curl -sSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            rm -rf /tmp/cmdline-extract "$ANDROID_HOME/cmdline-tools/latest"
+            mkdir -p /tmp/cmdline-extract
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract
+            mv /tmp/cmdline-extract/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Verify Project Layout & AndroidManifest.xml
+        shell: bash
+        run: |
+          set -e
+          ls -la app/src/main
+          if [ ! -f app/src/main/AndroidManifest.xml ] && [ -f app/src/main/res/AndroidManifest.xml ]; then
+            cp app/src/main/res/AndroidManifest.xml app/src/main/AndroidManifest.xml
+          fi
+          test -f app/src/main/AndroidManifest.xml
+
+      - name: Ensure gradlew executable & wrapper jar
+        shell: bash
+        run: |
+          set -e
+          sed -i 's/\r$//' ./gradlew
+          chmod +x ./gradlew
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version 8.11.1 --distribution-type bin --no-daemon
+          fi
+
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -eo pipefail
+          ./gradlew :app:assembleDebug --no-daemon --rerun-tasks --warning-mode=summary 2>&1 | tee /tmp/gradle-build.log
+
+      - name: Print Failure Summary
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "FAILURE:|> Task |Execution failed for|Caused by:|error:|warning:" /tmp/gradle-build.log 2>/dev/null | head -n 40 || true
+
+      - name: Upload Gradle Problems Report & Build Log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-diagnostics
+          path: |
+            build/reports/problems/**
+            /tmp/gradle-build.log
+          if-no-files-found: ignore
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffxmc-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
